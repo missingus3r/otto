@@ -33,6 +33,18 @@
   .listing-photo .mod-stamp {
     position: absolute; top: 12px; right: 12px;
   }
+  .listing-photo .ext-stamp {
+    position: absolute; bottom: 12px; left: 12px;
+    background: var(--ink); padding: 4px 8px;
+    font-family: 'DM Mono', monospace; font-size: 9px; letter-spacing: 0.18em;
+    color: var(--amber); border: 1px solid var(--amber);
+  }
+  .listing-photo .illus-stamp {
+    position: absolute; bottom: 12px; right: 12px;
+    background: rgba(10,9,8,0.85); padding: 4px 8px;
+    font-family: 'DM Mono', monospace; font-size: 9px; letter-spacing: 0.16em;
+    color: var(--ash); border: 1px solid var(--line-2);
+  }
   .listing-body { padding: 20px; flex: 1; display: flex; flex-direction: column; }
   .listing-title {
     font-family: 'Bodoni Moda', serif; font-style: italic; font-weight: 400;
@@ -160,10 +172,12 @@
       </div>
     <% } else { %>
       <div class="listings-grid">
-        <% explore.forEach(function(l) { var img = imgFor(l); %>
+        <% explore.forEach(function(l) { var img = imgFor(l); var ext = l.source && l.source.kind === 'reddit'; var illus = ext && l.source.illustrativeImage; %>
           <a class="listing-card" href="/listings/<%= l._id %>">
             <div class="listing-photo"<% if (img) { %> style="background-image:url('<%= img %>')"<% } %>>
               <span class="corner-stamp">#<%= String(l._id).slice(-6) %> · <%= kindLabel(l.type) %></span>
+              <% if (ext) { %><span class="ext-stamp">↗ <%= (l.source.subreddit ? 'r/' + l.source.subreddit : 'REDDIT') %></span><% } %>
+              <% if (illus) { %><span class="illus-stamp"><%= t('listings.external.illustrativeShort') %></span><% } %>
             </div>
             <div class="listing-body">
               <div class="listing-title"><%= l.title %></div>

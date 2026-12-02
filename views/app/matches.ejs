@@ -43,6 +43,19 @@
   .sm-when { font-family: 'DM Mono', monospace; font-size: 10px; color: var(--ash); margin-top: 4px; }
 
   .actions { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .ext-disclaimer {
+    margin: 12px 0; padding: 12px 14px;
+    border: 1px dashed var(--amber); background: rgba(217,164,65,0.05);
+  }
+  .ext-disclaimer .ext-tag {
+    font-family: 'DM Mono', monospace; font-size: 10px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--amber); margin-bottom: 6px;
+  }
+  .ext-disclaimer p { font-size: 13px; color: var(--paper-2); line-height: 1.5; margin: 0 0 8px; }
+  .ext-disclaimer .ext-link {
+    font-family: 'DM Mono', monospace; font-size: 11px; letter-spacing: 0.06em;
+    color: var(--amber); text-decoration: none; border-bottom: 1px solid var(--amber);
+  }
   @media (max-width: 900px) { .matches-grid { grid-template-columns: 1fr; } .sm-rail { position: static; } }
 </style>
 
@@ -80,7 +93,8 @@
              var other = iOwnA ? m.listingB : m.listingA;
              var iAccepted = (iOwnA && (m.status === 'accepted_a' || m.status === 'accepted_both')) ||
                              (iOwnB && (m.status === 'accepted_b' || m.status === 'accepted_both'));
-             var canAct = (m.status === 'proposed' || m.status === 'accepted_a' || m.status === 'accepted_b') && !iAccepted;
+             var otherExternal = other && other.source && other.source.kind === 'reddit';
+             var canAct = (m.status === 'proposed' || m.status === 'accepted_a' || m.status === 'accepted_b') && !iAccepted && !otherExternal;
              var tx = (typeof txByMatch !== 'undefined' && txByMatch) ? txByMatch[String(m._id)] : null;
              var info = (typeof reviewInfo !== 'undefined' && reviewInfo) ? reviewInfo[String(m._id)] : null;
              var canChat = ['accepted_a','accepted_b','accepted_both'].indexOf(m.status) !== -1;
@@ -121,6 +135,18 @@
               <div class="match-reason">"<%= m.agentRationale %>"</div>
             <% } %>
 
+            <% if (otherExternal) { %>
+              <div class="ext-disclaimer">
+                <div class="ext-tag">⚠ <%= t('listings.external.badge') %></div>
+                <p><%= t('matches.externalNote') %></p>
+                <% if (other.source && other.source.url) { %>
+                  <a class="ext-link" href="<%= other.source.url %>" target="_blank" rel="noopener nofollow">
+                    <%= t('listings.external.viewPost') %> ↗
+                  </a>
+                <% } %>
+              </div>
+            <% } %>
+
             <div style="display:flex; justify-content: space-between; align-items:center; flex-wrap:wrap; gap:10px;">
               <span class="chip <%= statusClass %>"><span class="dot"></span><%= t('matches.status.' + m.status) %></span>
               <div class="match-sub">
@@ -146,6 +172,19 @@
                   <input type="hidden" name="_csrf" value="<%= csrfToken %>">
                   <button class="btn ghost sm" type="submit"><%= t('matches.cancelTx') %></button>
                 </form>
+              <% } else if (otherExternal) { %>
+                <% if (m.brokerRequestedAt) { %>
+                  <span class="match-sub">✓ <%= t('matches.brokerRequested') %></span>
+                <% } else { %>
+                  <form action="/matches/<%= m._id %>/broker" method="post" data-confirm="<%= t('matches.brokerConfirm') %>" style="display:inline;">
+                    <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                    <button class="btn sm" type="submit"><%= t('matches.broker') %></button>
+                  </form>
+                <% } %>
+                <form action="/matches/<%= m._id %>/reject" method="post" data-confirm="<%= t('matches.reject') %>?" style="display:inline;">
+                  <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                  <button class="btn ghost sm" type="submit"><%= t('matches.reject') %></button>
+                </form>
               <% } else if (iAccepted) { %>
                 <span class="match-sub"><%= t('matches.waiting') %></span>
               <% } else if (canAct) { %>
@@ -169,7 +208,7 @@
             </div>
 
             <%
-              var canCounter = ['proposed','accepted_a','accepted_b'].indexOf(m.status) !== -1;
+              var canCounter = ['proposed','accepted_a','accepted_b'].indexOf(m.status) !== -1 && !otherExternal;
               if (canCounter) {
             %>
               <details style="margin-top:14px;">

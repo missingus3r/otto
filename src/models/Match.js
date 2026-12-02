@@ -30,6 +30,10 @@ const matchSchema = new mongoose.Schema({
     default: 'proposed',
   },
   offers: { type: [offerSchema], default: [] },
+  // Set when a user asks otto to broker a deal with the counterpart of an
+  // external (Reddit) listing — the bot side cannot accept on its own.
+  brokerRequestedAt: { type: Date },
+  brokerRequestedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   expiresAt: {
     type: Date,
     default: () => new Date(Date.now() + MATCH_TTL_HOURS * 60 * 60 * 1000),

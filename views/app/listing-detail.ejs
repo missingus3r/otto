@@ -37,6 +37,8 @@
   var ownerId = listing.userId && (listing.userId._id || listing.userId);
   var iAmOwner = currentUser && String(currentUser._id) === String(ownerId);
   var ownerDisplay = listing.userId && listing.userId.displayName ? listing.userId.displayName : '';
+  var isExternal = listing.source && listing.source.kind === 'reddit';
+  var illustrativeImg = isExternal && listing.source.illustrativeImage;
   function kindLabel(t) {
     if (t === 'sell') return 'VENDO';
     if (t === 'buy') return 'BUSCO';
@@ -57,6 +59,7 @@
     <div>
       <div class="photo-big" data-gallery-main-bg<% if (coverFull) { %> style="background-image:url('<%= coverFull %>')"<% } %>>
         <% if (listing.flagged) { %><span class="stamp">FLAGGED</span><% } %>
+        <% if (illustrativeImg) { %><span class="stamp" style="left:18px; right:auto; background:rgba(10,9,8,0.85); color:var(--amber); border:1px solid var(--amber);"><%= t('listings.external.illustrativeShort') %></span><% } %>
       </div>
       <% if (photos.length > 1) { %>
         <div class="gallery-strip">
@@ -83,6 +86,28 @@
         <%= listing.city || '—' %>
         <% if (listing.createdAt) { %> · publicado <%= new Date(listing.createdAt).toLocaleDateString() %><% } %>
       </div>
+
+      <% if (isExternal) { %>
+        <div class="banner warn" style="margin-top:18px;">
+          <div class="banner-stamp">↗ <%= listing.source.subreddit ? 'r/' + listing.source.subreddit : 'REDDIT' %></div>
+          <div class="banner-body">
+            <div class="banner-title"><%= t('listings.external.badge') %></div>
+            <p style="margin:6px 0 10px; color:var(--paper-2); font-size:14px; line-height:1.55;">
+              <%= t('listings.external.disclaimer') %>
+            </p>
+            <% if (illustrativeImg) { %>
+              <p style="margin:0 0 10px; color:var(--amber); font-size:13px; line-height:1.5;">
+                <%= t('listings.external.illustrative') %>
+              </p>
+            <% } %>
+            <% if (listing.source.url) { %>
+              <a class="btn ghost sm" href="<%= listing.source.url %>" target="_blank" rel="noopener nofollow">
+                <%= t('listings.external.viewPost') %> ↗
+              </a>
+            <% } %>
+          </div>
+        </div>
+      <% } %>
 
       <% if (listing.description) { %>
         <p class="detail-desc"><%= listing.description %></p>

@@ -4,12 +4,22 @@
   .auth-wrap { display: grid; grid-template-columns: 1.05fr 1fr; height: 100vh; }
   .auth-visual {
     position: relative;
+    overflow: hidden;
     background:
-      linear-gradient(180deg, rgba(10,9,8,0.5) 0%, rgba(10,9,8,0.95) 100%),
-      url("https://images.unsplash.com/photo-1532009324734-20a7a5813719?w=1400&q=70&auto=format") center/cover no-repeat;
+      radial-gradient(120% 90% at 25% 15%, rgba(179,38,30,0.20) 0%, transparent 48%),
+      radial-gradient(90% 80% at 85% 90%, rgba(179,38,30,0.10) 0%, transparent 45%),
+      linear-gradient(180deg, var(--ink-2, #14110f) 0%, var(--ink, #0a0908) 100%);
     padding: 48px;
     display: flex; flex-direction: column; justify-content: space-between;
   }
+  .auth-visual::after {
+    content: "";
+    position: absolute; inset: 0;
+    background: repeating-linear-gradient(8deg, transparent 0 36px, rgba(243,239,230,0.022) 36px 72px);
+    transform: skewX(-6deg);
+    pointer-events: none;
+  }
+  .auth-visual > * { position: relative; z-index: 1; }
   .auth-brand { font-family: 'Bodoni Moda', serif; font-style: italic; font-size: 32px; color: var(--paper); text-decoration: none; }
   .auth-quote {
     font-family: 'Bodoni Moda', serif; font-style: italic; font-weight: 400;
@@ -77,9 +87,6 @@
         <button class="btn" type="submit" style="width:100%; justify-content:center; padding:16px;">
           <%= t('auth.login') %> <span class="arrow">→</span>
         </button>
-        <p class="hint" style="margin-top:14px; text-align:center;">
-          Rate limit: 30 / 15 min · Mensaje genérico para credenciales inválidas (mitiga email enumeration)
-        </p>
       </form>
 
       <div class="alt-link" style="margin-top:18px;">

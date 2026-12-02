@@ -8,12 +8,19 @@ import Transaction from '../models/Transaction.js';
 import LedgerEntry from '../models/LedgerEntry.js';
 import Review from '../models/Review.js';
 import Message from '../models/Message.js';
+import { sendMail } from '../services/email.js';
 
 const router = express.Router();
 router.use(requireAuth);
 
 function clean(s) {
   return sanitizeHtml(String(s || ''), { allowedTags: [], allowedAttributes: {} }).trim();
+}
+
+// Is this listing an external (Reddit) import? Such listings are owned by the
+// bot user and cannot accept a match on their own — they go through /broker.
+function isExternal(listing) {
+  return !!(listing && listing.source && listing.source.kind === 'reddit');
 }
 
 router.get('/', async (req, res, next) => {
@@ -81,6 +88,13 @@ router.post('/:id/accept', async (req, res, next) => {
     const ownerB = String(m.listingB.userId);
     if (userId !== ownerA && userId !== ownerB) {
       return res.status(403).render('error', { status: 403, message: 'Forbidden' });
+    }
+
+    // If the counterpart is an external (Reddit) listing, the bot can't accept.
+    // Steer the user to the broker flow instead of leaving the match half-open.
+    if (isExternal(m.listingA) || isExternal(m.listingB)) {
+      req.session.flash = { type: 'error', message: res.locals.t('matches.externalUseBroker') };
+      return res.redirect('/matches');
     }
 
     let nextStatus = m.status;
@@ -391,6 +405,83 @@ router.post('/:matchId/offers/:offerId/reject', async (req, res, next) => {
     }
     offer.status = 'rejected';
     await m.save();
+    res.redirect('/matches');
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Ask otto to broker a deal with the counterpart of an external (Reddit)
+// listing. The other "party" is a public post, not a platform user, so otto
+// (the operator) reaches out on Reddit on the user's behalf. We record the
+// intent and notify the operator inbox; the user gets a confirmation.
+router.post('/:id/broker', async (req, res, next) => {
+  try {
+    const m = await Match.findById(req.params.id).populate('listingA').populate('listingB');
+    if (!m) return res.status(404).render('error', { status: 404, message: 'Not found' });
+
+    const userId = String(req.user._id);
+    const iOwnA = String(m.listingA.userId) === userId;
+    const iOwnB = String(m.listingB.userId) === userId;
+    if (!iOwnA && !iOwnB) {
+      return res.status(403).render('error', { status: 403, message: 'Forbidden' });
+    }
+
+    const mine = iOwnA ? m.listingA : m.listingB;
+    const other = iOwnA ? m.listingB : m.listingA;
+    if (!isExternal(other)) {
+      req.session.flash = { type: 'error', message: res.locals.t('matches.brokerOnlyExternal') };
+      return res.redirect('/matches');
+    }
+    if (['rejected', 'expired'].includes(m.status)) {
+      return res.redirect('/matches');
+    }
+    if (m.brokerRequestedAt) {
+      req.session.flash = { type: 'success', message: res.locals.t('matches.brokerAlready') };
+      return res.redirect('/matches');
+    }
+
+    m.brokerRequestedAt = new Date();
+    m.brokerRequestedBy = req.user._id;
+    await m.save();
+
+    await LedgerEntry.create({
+      action: 'broker_requested',
+      data: {
+        matchId: m._id,
+        requestedBy: userId,
+        externalUrl: other.source && other.source.url,
+        externalId: other.source && other.source.externalId,
+        proposedPrice: m.proposedPrice,
+        currency: m.currency,
+      },
+    });
+
+    // Notify the operator inbox so a human can reach out on Reddit.
+    const operator =
+      process.env.REDDIT_CONTACT_EMAIL ||
+      process.env.ADMIN_EMAIL ||
+      'admin@otto.local';
+    const subject = `otto broker request — ${mine.title}`;
+    const body = [
+      `Un usuario pidió que otto contacte al autor de un post de Reddit para cerrar un trade.`,
+      ``,
+      `Usuario: ${req.user.displayName || ''} <${req.user.email}>`,
+      `Listing del usuario: ${mine.title} (${mine.type})`,
+      `Precio propuesto por el agente: ${m.proposedPrice} ${m.currency}`,
+      ``,
+      `Post externo (Reddit):`,
+      `  Título: ${other.title}`,
+      `  Autor: u/${(other.source && other.source.author) || '?'}`,
+      `  URL: ${(other.source && other.source.url) || ''}`,
+      ``,
+      `Match: ${m._id}`,
+    ].join('\n');
+    sendMail({ to: operator, subject, text: body }).catch((e) =>
+      console.error('[broker] notify failed:', e.message)
+    );
+
+    req.session.flash = { type: 'success', message: res.locals.t('matches.brokerSent') };
     res.redirect('/matches');
   } catch (err) {
     next(err);

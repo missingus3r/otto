@@ -12,6 +12,8 @@ const ledgerSchema = new mongoose.Schema({
       'transaction_completed',
       'transaction_cancelled',
       'transaction_half_completed',
+      'reddit_listing_created',
+      'broker_requested',
     ],
     required: true,
   },

@@ -15,6 +15,9 @@ const userSchema = new mongoose.Schema({
   passwordHash: { type: String, required: true },
   displayName: { type: String, default: '' },
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
+  // Non-human platform accounts (e.g. the Reddit ingestion bot that owns
+  // imported listings). Excluded from deletion sweeps and reputation prompts.
+  isSystem: { type: Boolean, default: false },
   lang: { type: String, enum: SUPPORTED_LANGS, default: 'es' },
   createdAt: { type: Date, default: Date.now },
   lastLoginAt: { type: Date },

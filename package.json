@@ -7,7 +7,10 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "agent:run-once": "node src/scripts/runAgentOnce.js"
+    "agent:run-once": "node src/scripts/runAgentOnce.js",
+    "agent:export": "node src/scripts/exportAgentTasks.js",
+    "agent:apply": "node src/scripts/applyAgentResults.js",
+    "assets:cat-images": "node src/scripts/generateCategoryImages.js"
   },
   "engines": {
     "node": ">=20"
@@ -26,7 +29,6 @@
     "multer": "^2.0.2",
     "node-cron": "^3.0.3",
     "nodemailer": "^10.6.1",
-    "openai": "^4.65.0",
     "sanitize-html": "^2.17.0",
     "sharp": "^0.35.5",
     "web-push": "^3.6.7"

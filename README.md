@@ -1,6 +1,6 @@
 # otto
 
-Agent-mediated marketplace. Users list items with a price range (or item-for-item swap). A **single background LLM** scans every open listing, looks up market prices, and proposes deals to users. Nothing closes without an explicit one-tap human approval.
+Agent-mediated marketplace. Users list items with a price range (or item-for-item swap). A **single background agent — Claude Code on a cron** — scans every open listing, looks up market prices, and proposes deals to users. Nothing closes without an explicit one-tap human approval.
 
 ## Why this design
 
@@ -14,23 +14,22 @@ The asymmetry from #2 is fatal in a public marketplace. So **otto inverts the ar
 ## Architecture (high level)
 
 ```
-[user device] ──▶ [Express + EJS app] ──▶ [MongoDB]
-                          ▲                    ▲
-                          │                    │
-                  ┌───────┴───────┐    ┌───────┴───────┐
-                  │  Web routes   │    │ Agent service │
-                  │  /listings    │    │  (cron 5min)  │
-                  │  /matches     │    │  scans open   │
-                  │  /admin       │    │  listings,    │
-                  └───────────────┘    │  calls LLM,   │
-                                       │  proposes     │
-                                       │  matches      │
-                                       └───────────────┘
-                                               │
-                                               ▼
-                                        [OpenAI API]
-                                        (gpt-4o-mini)
+[user device] ──▶ [Express + EJS app] ──▶ [MongoDB] ◀── [Claude Code agent]
+                          ▲                    ▲              (cron, headless)
+                          │                    │                    │
+                  ┌───────┴───────┐    ┌───────┴───────┐    reads via npm run
+                  │  Web routes   │    │ Sweep service │    agent:export,
+                  │  /listings    │    │  (cron, det.) │    reasons (match +
+                  │  /matches     │    │  expire, reopen│   classify Reddit),
+                  │  /admin       │    │  close stale   │   writes via npm run
+                  └───────────────┘    └───────────────┘    agent:apply
 ```
+
+The Express app only serves the web UI and runs *deterministic* housekeeping on
+its cron (expiring matches, reopening orphans, closing stale Reddit imports).
+All the *intelligence* — pairing listings and turning Reddit posts into listings
+— happens out-of-process in a headless Claude Code run on a cron. There is no
+LLM API key in the app. See [docs/agent-playbook.md](docs/agent-playbook.md).
 
 ## Stack
 
@@ -39,7 +38,7 @@ The asymmetry from #2 is fatal in a public marketplace. So **otto inverts the ar
 - **DB**: MongoDB Atlas
 - **Sessions**: connect-mongo + express-session
 - **i18n**: ES / PT / EN (JSON files + middleware)
-- **Agent**: node-cron + OpenAI SDK (single model, configurable)
+- **Agent**: headless Claude Code on a cron (no LLM API key) + node-cron for deterministic sweeps
 - **Auth**: bcryptjs + sessions (basic email/password)
 
 ## Roles
@@ -53,12 +52,17 @@ The asymmetry from #2 is fatal in a public marketplace. So **otto inverts the ar
 git clone https://github.com/missingus3r/otto.git
 cd otto
 cp .env.example .env
-# edit .env: set MONGO_URI, OPENAI_API_KEY, SESSION_SECRET
+# edit .env: set MONGO_URI and SESSION_SECRET (no LLM API key needed)
 npm install
 npm run dev
 ```
 
 The server starts on `http://localhost:3000`. First boot creates an `admin` user from `ADMIN_EMAIL`/`ADMIN_PASSWORD` if no admin exists.
+
+The matching/classification agent runs separately and is started **manually**:
+open Claude Code in this folder and run the `/otto-agent` slash command (or paste
+[docs/agent-playbook.md](docs/agent-playbook.md) and say "do one cycle now").
+That runs `agent:export`, reasons, and runs `agent:apply` for you.
 
 ## The ledger
 
@@ -104,6 +108,7 @@ Every transaction (listing → match → accepted → completed) writes an immut
 - [x] Admin activity logs
 
 ### v0.3 — candidates
+- [x] Seeded supply from Reddit — import offers/requests from a subreddit (LLM-parsed) so the agent has supply with no human users; matches link back to the original post and offer an "otto brokers it" flow. See "Seeded supply" below.
 - [ ] Real escrow / payment integration (Mercado Pago, Stripe)
 - [ ] In-person meetup safety: shared location pin (one-time)
 - [ ] Saved searches → push when a new match shows up
@@ -114,6 +119,48 @@ Every transaction (listing → match → accepted → completed) writes an immut
 - [ ] LLM-driven duplicate detection across listings
 - [ ] Per-listing analytics for owner (views, match attempts)
 - [ ] Per-category sub-attributes (size, year, condition)
+
+## Seeded supply (Reddit ingestion)
+
+The marketplace is useless empty. To bootstrap liquidity, otto ingests public
+posts from a subreddit (default `r/UruguayMarketplace`). The export step fetches
+them; the Claude Code agent classifies each into a structured listing; the apply
+step stores the relevant ones as **open listings owned by a system bot user**.
+The agent then treats them like any other listing, so a brand-new human user
+gets real matches on day one.
+
+External listings are clearly disclaimed: a badge in the feed, a notice on the
+detail page and on the match ("price may have changed / item may be gone"), and
+a link to the original Reddit post. Because the bot can't accept a deal on its
+own, a match against an external listing replaces *Accept* with **"Have otto
+contact the seller"** — recording the intent and emailing the operator inbox so
+a human reaches out on Reddit on the user's behalf.
+
+Ingestion reads the subreddit's **public Atom/RSS feed**
+(`/r/<sub>/new/.rss`) — no Reddit account, app, or API key required. (The `.json`
+API is avoided on purpose: Reddit serves it a 403 to most non-browser clients.)
+
+```bash
+# In .env:
+REDDIT_INGEST_ENABLED=true
+REDDIT_SUBREDDITS=UruguayMarketplace
+REDDIT_USER_AGENT="otto-marketplace/0.1 (by /u/yourname)"
+```
+
+Reddit posts ride the same export → reason → apply cycle as matching: run
+`/otto-agent` in Claude Code and it classifies `rawRedditPosts`, proposes
+matches, and applies — all in one manual cycle.
+
+Imported posts older than `REDDIT_LISTING_TTL_DAYS` are auto-closed since the
+offer has likely gone stale. Classification is done by the background Claude Code
+agent — no LLM API key involved.
+
+**Images.** If the post has an image, it's downloaded and self-hosted (the CSP
+only allows `'self'`, so external hotlinks won't render) at the highest
+resolution available. If it has none, the listing gets a per-category
+illustrative placeholder — generated by `npm run assets:cat-images` into
+`public/img/cat/` — and the UI shows an "imagen ilustrativa" disclaimer so it's
+never mistaken for the real item.
 
 ## License
 

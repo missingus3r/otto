@@ -65,10 +65,14 @@ async function start() {
       console.warn('[pwa] icon generation skipped:', e.message);
     }
 
+    // Node-side cron does deterministic housekeeping only (expire matches,
+    // reopen orphans, close stale Reddit imports). The intelligent matching and
+    // Reddit classification run out-of-process via the background Claude Code
+    // agent — see docs/agent-playbook.md.
     if (process.env.AGENT_ENABLED === 'true') {
       startAgentCron();
     } else {
-      console.log('[agent] disabled by env (AGENT_ENABLED != true)');
+      console.log('[agent] sweep disabled by env (AGENT_ENABLED != true)');
     }
     // Account deletion cron always runs (daily, low cost).
     startAccountDeletionCron();

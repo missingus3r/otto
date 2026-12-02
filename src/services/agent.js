@@ -5,14 +5,11 @@ import Listing from '../models/Listing.js';
 import Match from '../models/Match.js';
 import AgentLog from '../models/AgentLog.js';
 import LedgerEntry from '../models/LedgerEntry.js';
-import { matchListings } from './llm.js';
-import { getMarketBaseline } from './priceScraper.js';
 import { notifyUser } from './push.js';
 import { tForLang } from './i18n.js';
+import { expireStale as expireStaleReddit } from './redditIngest.js';
 import User from '../models/User.js';
 
-const BATCH_SIZE = 30;
-const PRICE_SCRAPE_ENABLED = process.env.PRICE_SCRAPE_ENABLED === 'true';
 const ACCOUNT_DELETION_GRACE_DAYS = parseInt(
   process.env.ACCOUNT_DELETION_GRACE_DAYS || '7',
   10
@@ -36,12 +33,6 @@ export function resume() {
   console.log('[agent] resumed');
 }
 
-function chunk(arr, size) {
-  const out = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-}
-
 async function existsMatch(aId, bId) {
   const ids = [aId, bId].sort((x, y) => String(x).localeCompare(String(y)));
   const found = await Match.findOne({
@@ -53,27 +44,7 @@ async function existsMatch(aId, bId) {
   return !!found;
 }
 
-// Enrich each listing with a marketReference (median, samples, source) by
-// hitting the public scraper. Runs in parallel; failures degrade to null.
-async function enrichWithMarket(listings) {
-  if (!PRICE_SCRAPE_ENABLED) return listings;
-  const enriched = await Promise.all(
-    listings.map(async (l) => {
-      // skip swaps — no monetary baseline relevant.
-      if (l.type === 'swap') return l;
-      try {
-        const baseline = await getMarketBaseline(l.title, l.currency || 'UYU');
-        return { ...l, marketReference: baseline };
-      } catch (err) {
-        console.warn('[priceScraper] enrich failed:', err.message);
-        return l;
-      }
-    })
-  );
-  return enriched;
-}
-
-// Sweep at the start of every run:
+// Sweep:
 //  1) Expire matches whose expiresAt has passed (any non-terminal status).
 //  2) Reopen listings that are still 'matched' but have no live match.
 async function expireAndCleanup() {
@@ -126,6 +97,119 @@ async function expireAndCleanup() {
   }
 }
 
+// Push-notify both owners of a freshly proposed match, each in their language.
+// Never throws — notifications must not break the apply pipeline.
+async function notifyMatchOwners(a, b, rationale) {
+  try {
+    const shortRationale = (rationale || '').slice(0, 140);
+    const buildPayload = (lang) => ({
+      title: tForLang(lang, 'push.match.title'),
+      body: shortRationale || tForLang(lang, 'push.match.fallback'),
+      url: '/matches',
+    });
+    const [userA, userB] = await Promise.all([
+      User.findById(a.userId).select('lang').lean(),
+      User.findById(b.userId).select('lang').lean(),
+    ]);
+    const langA = (userA && userA.lang) || process.env.DEFAULT_LANG || 'es';
+    const langB = (userB && userB.lang) || process.env.DEFAULT_LANG || 'es';
+    await Promise.all([
+      notifyUser(a.userId, buildPayload(langA), 'matches').catch((e) =>
+        console.error('[push] notify A failed:', e.message)
+      ),
+      notifyUser(b.userId, buildPayload(langB), 'matches').catch((e) =>
+        console.error('[push] notify B failed:', e.message)
+      ),
+    ]);
+  } catch (pushErr) {
+    console.error('[push] notification block failed:', pushErr.message);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Match decisions come from the background Claude Code agent (see
+// docs/agent-playbook.md), not an in-process LLM. This function applies a list
+// of proposed matches, enforcing every hard rule the prompt is also told about,
+// so a bad/hallucinated pair can never reach the DB:
+//   - both listings must exist and be open,
+//   - owned by different users,
+//   - same category,
+//   - no pre-existing match for the pair.
+// Returns { proposed, skipped }.
+// ─────────────────────────────────────────────────────────────────────────
+export async function applyMatchDecisions(decisions, opts = {}) {
+  const runId = opts.runId || crypto.randomUUID();
+  const list = Array.isArray(decisions) ? decisions : [];
+  let proposed = 0;
+  let skipped = 0;
+
+  for (const d of list) {
+    const aId = d.listingAId || d.listingA;
+    const bId = d.listingBId || d.listingB;
+    if (!aId || !bId || String(aId) === String(bId)) {
+      skipped += 1;
+      continue;
+    }
+
+    const [a, b] = await Promise.all([
+      Listing.findById(aId).lean(),
+      Listing.findById(bId).lean(),
+    ]);
+    if (!a || !b) {
+      skipped += 1;
+      continue;
+    }
+    if (a.status !== 'open' || b.status !== 'open') {
+      skipped += 1;
+      continue;
+    }
+    if (String(a.userId) === String(b.userId)) {
+      skipped += 1;
+      continue;
+    }
+    if (a.category && b.category && a.category !== b.category) {
+      skipped += 1;
+      continue;
+    }
+    if (await existsMatch(a._id, b._id)) {
+      skipped += 1;
+      continue;
+    }
+
+    const score = Math.max(0, Math.min(100, Math.round(Number(d.score) || 0)));
+    const created = await Match.create({
+      listingA: a._id,
+      listingB: b._id,
+      agentScore: score,
+      agentRationale: (d.rationale || '').slice(0, 500),
+      proposedPrice: Number(d.proposedPrice) || 0,
+      currency: d.currency || a.currency || 'UYU',
+      status: 'proposed',
+    });
+
+    await LedgerEntry.create({
+      action: 'match_proposed',
+      data: {
+        matchId: created._id,
+        listingA: a._id,
+        listingB: b._id,
+        score: created.agentScore,
+        proposedPrice: created.proposedPrice,
+        runId,
+      },
+    });
+
+    await notifyMatchOwners(a, b, created.agentRationale);
+    proposed += 1;
+  }
+
+  console.log(`[agent] applied match decisions — proposed=${proposed} skipped=${skipped}`);
+  return { proposed, skipped };
+}
+
+// The Node-side cron is now purely deterministic housekeeping: expire stale
+// matches, reopen orphaned listings, and close stale Reddit imports. The
+// intelligent matching/classification is done out-of-process by Claude Code.
 export async function runOnce() {
   if (_running) {
     console.log('[agent] previous run still in progress — skipping');
@@ -142,118 +226,31 @@ export async function runOnce() {
   const log = await AgentLog.create({ runId, startedAt });
 
   let listingsScanned = 0;
-  let matchesProposed = 0;
-  let llmTokensUsed = 0;
   let errMsg = '';
 
   try {
-    // sweep stale matches & orphan-matched listings BEFORE pulling open ones.
     await expireAndCleanup();
-
-    const openListings = await Listing.find({
-      status: 'open',
-      moderationStatus: { $nin: ['pending', 'rejected'] },
-    }).lean();
-    listingsScanned = openListings.length;
-
-    if (listingsScanned < 2) {
-      console.log('[agent] not enough open listings to match');
-    } else {
-      for (const batch of chunk(openListings, BATCH_SIZE)) {
-        // Inject market baselines (parallel; gated by env).
-        const enrichedBatch = await enrichWithMarket(batch);
-
-        let result;
-        try {
-          result = await matchListings(enrichedBatch);
-        } catch (err) {
-          console.error('[agent] llm batch failed:', err.message);
-          continue;
-        }
-        llmTokensUsed += result.tokensUsed || 0;
-
-        for (const m of result.matches) {
-          // map back to listings in this batch (defensive)
-          const a = batch.find((l) => String(l._id) === String(m.listingAId));
-          const b = batch.find((l) => String(l._id) === String(m.listingBId));
-          if (!a || !b) continue;
-          if (String(a.userId) === String(b.userId)) continue;
-          // Hard rule: same category required.
-          if (a.category && b.category && a.category !== b.category) {
-            continue;
-          }
-          if (await existsMatch(a._id, b._id)) continue;
-
-          const created = await Match.create({
-            listingA: a._id,
-            listingB: b._id,
-            agentScore: Math.round(m.score),
-            agentRationale: m.rationale || '',
-            proposedPrice: Number(m.proposedPrice) || 0,
-            currency: m.currency || a.currency || 'UYU',
-            status: 'proposed',
-          });
-
-          await LedgerEntry.create({
-            action: 'match_proposed',
-            data: {
-              matchId: created._id,
-              listingA: a._id,
-              listingB: b._id,
-              score: created.agentScore,
-              proposedPrice: created.proposedPrice,
-              runId,
-            },
-          });
-
-          // Push notify both owners in their own language. Wrapped in
-          // try/catch — agent must NOT crash if push fails for any reason.
-          try {
-            const shortRationale = (created.agentRationale || '').slice(0, 140);
-            const buildPayload = (lang) => ({
-              title: tForLang(lang, 'push.match.title'),
-              body: shortRationale || tForLang(lang, 'push.match.fallback'),
-              url: '/matches',
-            });
-            const [userA, userB] = await Promise.all([
-              User.findById(a.userId).select('lang').lean(),
-              User.findById(b.userId).select('lang').lean(),
-            ]);
-            const langA = (userA && userA.lang) || process.env.DEFAULT_LANG || 'es';
-            const langB = (userB && userB.lang) || process.env.DEFAULT_LANG || 'es';
-            await Promise.all([
-              notifyUser(a.userId, buildPayload(langA), 'matches').catch((e) =>
-                console.error('[push] notify A failed:', e.message)
-              ),
-              notifyUser(b.userId, buildPayload(langB), 'matches').catch((e) =>
-                console.error('[push] notify B failed:', e.message)
-              ),
-            ]);
-          } catch (pushErr) {
-            console.error('[push] notification block failed:', pushErr.message);
-          }
-
-          matchesProposed += 1;
-        }
-      }
+    try {
+      await expireStaleReddit();
+    } catch (e) {
+      console.warn('[agent] reddit expireStale failed:', e.message);
     }
+    listingsScanned = await Listing.countDocuments({ status: 'open' });
   } catch (err) {
-    console.error('[agent] run failed:', err);
+    console.error('[agent] sweep failed:', err);
     errMsg = err.message || String(err);
   } finally {
     log.finishedAt = new Date();
     log.listingsScanned = listingsScanned;
-    log.matchesProposed = matchesProposed;
-    log.llmTokensUsed = llmTokensUsed;
+    log.matchesProposed = 0;
+    log.llmTokensUsed = 0;
     log.error = errMsg;
     await log.save();
     _running = false;
   }
 
   console.log(
-    `[agent] run ${runId} done — scanned=${listingsScanned} proposed=${matchesProposed} tokens=${llmTokensUsed}${
-      errMsg ? ' err=' + errMsg : ''
-    }`
+    `[agent] sweep ${runId} done — open=${listingsScanned}${errMsg ? ' err=' + errMsg : ''}`
   );
 
   return log.toObject();
@@ -269,7 +266,7 @@ export function startAgentCron() {
   _scheduledTask = cron.schedule(cron.validate(expr) ? expr : '*/5 * * * *', () => {
     runOnce().catch((e) => console.error('[agent] tick error:', e));
   });
-  console.log(`[agent] scheduled (every ${interval} min)`);
+  console.log(`[agent] sweep cron scheduled (every ${interval} min)`);
   return _scheduledTask;
 }
 
@@ -284,6 +281,7 @@ export async function runAccountDeletionSweep() {
   const candidates = await User.find({
     deletionRequestedAt: { $lt: cutoff },
     banned: { $ne: true },
+    isSystem: { $ne: true },
   });
 
   let count = 0;
@@ -326,6 +324,7 @@ export function startAccountDeletionCron() {
 export default {
   runOnce,
   startAgentCron,
+  applyMatchDecisions,
   pause,
   resume,
   isPaused,
